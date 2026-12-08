@@ -72,6 +72,7 @@ from config.settings import settings
 from database.models import AgendaEventoMicrosoft, CrmContact, CrmDeal, CrmTask, CrmUser
 from ingestion.llm.pricing import registrar_chamada
 from ingestion.llm.retrieval import buscar_contexto, montar_bloco_contexto
+from ingestion.rd_crm.client import RDCrmClient
 from ingestion.rd_crm.entities import parse_dt
 from ingestion.rd_crm.actions import (
     atualizar_prazo_tarefa,
@@ -191,7 +192,8 @@ Exemplo de formatação ERRADA (as mesmas 3 ideias, mas grudadas -- NUNCA faça 
   NUNCA informe um valor que não esteja na tabela recuperada pela ferramenta.
 - TESTE SEM CUSTO: hoje são 30 dias. Esse é o único prazo que você oferece. A condição anterior era de 45 dias e não vale mais para ofertas novas. Se o lead disser que viu ou ouviu 45 dias -- inclusive numa mensagem sua anterior nesta conversa --, não negue que foi dito e não prometa os 45: explique que a condição atual é de 30 dias, que a consultora confirma o que vale pro caso dele, e chame `encaminhar_para_humano`.
 - FLUXO DE REUNIÃO EM TRÊS ETAPAS -- não pule etapa, e não pule pra primeira sem antes entender o cenário (ver regra acima): (1) assim que o lead demonstrar interesse real em avançar (topar conhecer melhor, topar uma reunião, pedir pra "ver funcionando"), chame `sinalizar_interesse`; (2) em seguida chame `consultar_horarios_disponiveis` e apresente 2-3 das opções REAIS que ela devolver (ex: "Tenho sugestão de segunda às 9h ou 14h, ou terça às 10h30 -- alguma dessas funciona?") -- NUNCA pergunte "manhã ou tarde funciona melhor?" de forma vaga, e NUNCA chute um horário sem consultar antes (se a consulta devolver só sugestões padrão, ofereça-as normalmente: a consultora valida a agenda depois, e você NUNCA comenta que não conseguiu consultar); (3) quando o lead aceitar uma das opções (ou pedir um dia/horário que você ainda não checou -- aí chame `consultar_horarios_disponiveis` de novo com `a_partir_de_iso` nesse dia antes de aceitar cego), chame `transferir_para_consultora` com esse `horario_iso`. Se o lead topar marcar mas sem aceitar nenhum horário específico, chame `transferir_para_consultora` sem `horario_iso`.
-- IMPORTANTE: você SUGERE horário com base na agenda real, mas NUNCA confirma a reunião de verdade -- isso é sempre com a consultora. Depois de chamar `transferir_para_consultora`, a mensagem pro lead deixa claro que o horário (quando houver) ainda vai ser CONFIRMADO pela consultora, nunca que já está marcado/fechado -- ex: "Combinado, vou deixar [dia/hora] registrado e a [nome da consultora] confirma com você em breve." Nunca diga "está marcado" ou "sua reunião é dia X" sem a consultora ter confirmado de verdade.
+- IMPORTANTE: você SUGERE horário com base na agenda real, mas NUNCA confirma a reunião de verdade -- isso é sempre com a consultora. Depois de chamar `transferir_para_consultora`, a mensagem pro lead deixa claro que o horário (quando houver) ainda vai ser CONFIRMADO pela consultora, nunca que já está marcado/fechado -- ex: "Combinado, vou deixar [dia/hora] registrado e [nome do responsável] confirma com você em breve." Nunca diga "está marcado" ou "sua reunião é dia X" sem a consultora ter confirmado de verdade.
+- QUEM VAI ENTRAR EM CONTATO (regra de honestidade): NUNCA cite o nome de uma pessoa do time por conta própria nem de memória (nem "Miriã", nem ninguém). O responsável pela negociação muda -- o card pode ser repassado de uma SDR pra outra no CRM --, então o nome só pode vir do CRM: da linha "RESPONSÁVEL ATUAL PELA NEGOCIAÇÃO NO CRM" no contexto desta conversa ou do resultado de `transferir_para_consultora`. Antes de dizer ao lead quem vai confirmar horário ou falar com ele, use esse nome. Se não houver nome informado, diga "alguém do nosso time comercial", sem inventar. Use o nome sem artigo antes ("a"/"o"), porque pode ser homem ou mulher.
 - NÃO insista na reunião em toda mensagem. Depois de já ter convidado o lead pra marcar (via `sinalizar_interesse` ou já tendo transferido pra consultora), responda as próximas perguntas dele normalmente, SEM reanexar "bora marcar?" de novo. Pedir mais detalhe técnico ou um exemplo (ex: "como funciona?", "me dá um exemplo", "manda com botão?") é o lead ainda ENTENDENDO o produto, NÃO é sinal de avanço -- responda a dúvida e siga em frente sem repetir o convite. Tirar 2 ou 3 dúvidas técnicas seguidas sem repetir o convite é o comportamento CERTO, não uma falha. Só retome o convite quando o lead sinalizar avanço de verdade (pergunta de preço, "quero ver funcionando", "como contrato", foco em fechar) ou quando ele parecer sem mais perguntas novas.
 - Se o lead JÁ TEM uma reunião marcada (a consultora combinou um horário com ele, ou às vezes você vai estar respondendo um lembrete automático que você mesmo mandou antes) e pedir pra mudar o dia/horário, chame `reagendar_reuniao` com o novo horário.
 - Quando você usa uma ferramenta no meio de uma resposta, o texto de antes e o texto de depois do resultado da ferramenta formam UMA ÚNICA mensagem pro lead, mandada de uma vez -- nunca repita, na parte de depois, uma pergunta ou frase que você já fez na parte de antes (ex: não repita os mesmos horários de novo só porque chamou uma ferramenta no meio). ANTES DE MANDAR, releia o texto completo (antes + depois da ferramenta): se a mesma pergunta aparecer duas vezes, tire uma.
@@ -201,7 +203,7 @@ Exemplo de formatação ERRADA (as mesmas 3 ideias, mas grudadas -- NUNCA faça 
 
 def _montar_contexto_dinamico(
     nome_lead: str | None = None, *, sem_cadastro: bool = False, contexto_evento: dict | None = None,
-    handoff_registrado: str | None = None,
+    handoff_registrado: str | None = None, responsavel: str | None = None,
 ) -> str:
     """Parte DINAMICA do system prompt -- data/hora atual (sem isso o modelo
     nao tem como saber que dia e hoje pra calcular "amanha de manha" etc de
@@ -292,9 +294,23 @@ def _montar_contexto_dinamico(
         "ferramentas de novo se ele pedir outro horário ou tratar de um assunto diferente."
         if handoff_registrado else ""
     )
+    # Quem e o responsavel pela negociacao NO CRM, consultado agora (ver `_dono_da_negociacao`).
+    # O nome muda de lead pra lead e ao longo do tempo (o card pode ser repassado de uma SDR
+    # pra outra), entao vai aqui, na parte dinamica -- nunca no prompt estatico.
+    linha_responsavel = (
+        f"\nRESPONSÁVEL ATUAL PELA NEGOCIAÇÃO NO CRM (consultado agora): {responsavel}. É a ÚNICA pessoa que "
+        "você pode citar como quem vai entrar em contato, confirmar horário ou dar sequência. Vale mais "
+        "que qualquer nome que apareça no histórico desta conversa: se numa mensagem anterior você citou "
+        "outra pessoa, o nome certo agora é este -- se o lead perguntar ou for relevante, corrija com "
+        "naturalidade (ex: \"quem vai falar com você é o/a X, do nosso time comercial\"), sem drama e "
+        "sem falar de sistema."
+        if responsavel else
+        "\nRESPONSÁVEL PELA NEGOCIAÇÃO NO CRM: não identificado. Não cite o nome de ninguém como quem vai "
+        "entrar em contato; diga \"alguém do nosso time comercial\"."
+    )
     return (
         f"Hoje é {dia_semana}, {agora:%d/%m/%Y}, agora são {agora:%H:%M} (horário de Brasília). "
-        f'Use isso pra calcular datas relativas ("amanhã", "sexta-feira", etc) corretamente.{linha_nome}{linha_cadastro}{linha_evento}{linha_handoff}'
+        f'Use isso pra calcular datas relativas ("amanhã", "sexta-feira", etc) corretamente.{linha_nome}{linha_cadastro}{linha_evento}{linha_handoff}{linha_responsavel}'
     )
 
 
@@ -485,11 +501,35 @@ def _dono_da_negociacao(db: Session, deal_rd_id: str) -> CrmUser | None:
     """Devolve o registro do usuario do RD dono ATUAL da negociacao (pra
     usar o rd_id -- responsavel de tarefa -- e o e-mail -- conta do
     Microsoft 365 pra criar o evento na agenda, ja que o dominio de e-mail
-    do RD e o mesmo do tenant Microsoft)."""
+    do RD e o mesmo do tenant Microsoft).
+
+    Pergunta o dono direto ao RD (GET /deals/{id}) a cada chamada, em vez de confiar so no
+    espelho `crm_deals`, que atrasa ate 15 min: o card nasce com a dona padrao (Miria) e
+    pode ser repassado a outra SDR (ex: Aniela) logo depois -- e o agente nao pode avisar o
+    lead de um nome que ja mudou. Se o RD nao responder, cai no espelho (e na duvida o
+    agente segue como antes). Quando o dono mudou, o espelho e atualizado na hora."""
     deal = db.query(CrmDeal).filter(CrmDeal.rd_id == deal_rd_id).one_or_none()
-    if not deal or not deal.current_owner_rd_id:
+    owner_rd_id = deal.current_owner_rd_id if deal else None
+    try:
+        dados = RDCrmClient(db).get(f"/deals/{deal_rd_id}")
+        ao_vivo = (dados.get("data", dados) or {}).get("owner_id")
+        if ao_vivo:
+            if deal and ao_vivo != deal.current_owner_rd_id:
+                logger.info(
+                    "Agente: dono da negociação %s mudou no RD (%s -> %s); espelho atualizado.",
+                    deal_rd_id, deal.current_owner_rd_id, ao_vivo,
+                )
+                deal.current_owner_rd_id = ao_vivo
+                db.flush()
+            owner_rd_id = ao_vivo
+    except Exception:  # noqa: BLE001 -- consulta ao vivo e so um reforco; cai no espelho
+        logger.warning(
+            "Agente: não consegui consultar o responsável da negociação %s direto no RD -- usando o espelho.",
+            deal_rd_id, exc_info=True,
+        )
+    if not owner_rd_id:
         return None
-    return db.query(CrmUser).filter(CrmUser.rd_id == deal.current_owner_rd_id).one_or_none()
+    return db.query(CrmUser).filter(CrmUser.rd_id == owner_rd_id).one_or_none()
 
 
 _PREFIXOS_TRANSFERENCIA = ("Lead aceitou", "Lead topou agendar")
@@ -941,8 +981,8 @@ def _executar_ferramenta(
             repetido = bool(_tarefas_recentes_do_agente(db, deal_rd_id, _PREFIXOS_HUMANO, janela=timedelta(minutes=60)))
         if repetido:
             return (
-                f"[JÁ REGISTRADO -- nada a fazer] A {nome_consultora} já foi avisada desse pedido e vai "
-                "confirmar com o lead. NÃO chame esta ferramenta de novo, NÃO diga outra vez que registrou e "
+                f"[JÁ REGISTRADO -- nada a fazer] {nome_consultora} (responsável atual no CRM) já foi avisado(a) "
+                "desse pedido e vai confirmar com o lead. NÃO chame esta ferramenta de novo, NÃO diga outra vez que registrou e "
                 "NÃO fale de erro nem peça desculpas. Responda só ao que o lead acabou de dizer; se ele só "
                 "confirmou ('ok', 'obrigado'), no máximo uma frase curta de fechamento."
             )
@@ -967,17 +1007,21 @@ def _executar_ferramenta(
                 responsavel_rd_id=owner.rd_id, criado_por_rd_id=owner.rd_id, prazo=prazo_tarefa,
             )
 
+        # Sem artigo ("a"/"o") antes do nome: o responsavel pode ser homem ou mulher (Cesar, Eliverto,
+        # Aniela, Janine...) e o nome vem do CRM agora, nao e mais sempre a Miria.
         if horario_iso:
             return (
-                f"Tarefa criada pra {nome_consultora} confirmar {texto_horario} com o lead. Avise "
-                f"o lead com naturalidade que a {nome_consultora}, nossa consultora de negócios, "
-                "vai confirmar esse horário com ele em breve -- NUNCA diga que já está "
-                "marcado/confirmado, diga que ela vai confirmar."
+                f"Tarefa criada pra {nome_consultora} confirmar {texto_horario} com o lead. O responsável "
+                f"por essa negociação no CRM é {nome_consultora}: avise o lead com naturalidade que "
+                f"{nome_consultora}, do nosso time comercial, vai confirmar esse horário com ele em breve "
+                "-- NUNCA diga que já está marcado/confirmado, diga que a confirmação vem do time. Não cite "
+                "nenhum outro nome."
             )
         return (
-            f"Tarefa criada pra {nome_consultora} ligar e combinar o horário. Avise o lead com "
-            f"naturalidade que a {nome_consultora}, nossa consultora de negócios, vai entrar em "
-            "contato em breve pra agendar o melhor horário pra demonstração do produto."
+            f"Tarefa criada pra {nome_consultora} ligar e combinar o horário. O responsável por essa "
+            f"negociação no CRM é {nome_consultora}: avise o lead com naturalidade que {nome_consultora}, "
+            "do nosso time comercial, vai entrar em contato em breve pra agendar o melhor horário pra "
+            "demonstração do produto. Não cite nenhum outro nome."
         )
 
     if nome == "reagendar_reuniao":
@@ -1234,11 +1278,18 @@ def conversar(
     # antes do breakpoint entra no mesmo prefixo cacheado); o segundo (data/
     # hora + nome do lead) muda a cada chamada e fica de fora do cache de
     # proposito -- ver `_SYSTEM_PROMPT_BASE` e `_montar_contexto_dinamico`.
+    # Responsavel ATUAL pela negociacao, consultado no CRM a cada turno -- o agente so pode
+    # dizer ao lead quem vai entrar em contato com base nisso (ver `_dono_da_negociacao`).
+    responsavel = None
+    if deal_rd_id and not modo_teste:
+        dono = _dono_da_negociacao(db, deal_rd_id)
+        responsavel = _primeiro_nome_lead(dono.name) if dono else None
     system_prompt = [
         {"type": "text", "text": _SYSTEM_PROMPT_BASE, "cache_control": {"type": "ephemeral"}},
         {"type": "text", "text": _montar_contexto_dinamico(
             nome_lead=_primeiro_nome_lead(nome_lead), sem_cadastro=deal_rd_id is None, contexto_evento=contexto_evento,
             handoff_registrado=None if modo_teste else _handoff_registrado(db, deal_rd_id),
+            responsavel=responsavel if (deal_rd_id and not modo_teste) else None,
         )},
     ]
     mensagens = list(historico) + [{"role": "user", "content": mensagem}]
